@@ -1,441 +1,340 @@
-// ====== 1. УТИЛИТЫ ======
-
+// ====== 1. УТИЛИТЫ: день начинается в 04:00 ======
 function getTodayDate() {
   const now = new Date();
-  const adjustedDate = new Date(now.getTime() - 4 * 60 * 60 * 1000);
-  return adjustedDate.toISOString().split('T')[0];
+  const adjusted = new Date(now.getTime() - 4 * 60 * 60 * 1000);
+  return adjusted.toISOString().split('T')[0];
+}
+function addDays(dateStr, days) {
+  const d = new Date(dateStr + 'T04:00:00');
+  d.setDate(d.getDate() + days);
+  return d.toISOString().split('T')[0];
 }
 
-// ====== 2. БАЗА ДАННЫХ ======
-
+// ====== 2. ИНДЕКСИРОВАННАЯ БАЗА (структура НЕ меняется = прогресс не стирается) ======
 const DB_NAME = 'ChinesePWA_DB';
 const DB_VERSION = 3;
-
 let db = null;
 
 function initDB() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => {
-      db = request.result;
-      resolve(db);
-    };
-
-    request.onupgradeneeded = (event) => {
-      const db = event.target.result;
-      if (!db.objectStoreNames.contains('words')) {
-        db.createObjectStore('words', { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains('sentences')) {
-        db.createObjectStore('sentences', { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains('settings')) {
-        db.createObjectStore('settings', { keyPath: 'key' });
-      }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => { db = req.result; resolve(db); };
+    req.onupgradeneeded = (e) => {
+      const d = e.target.result;
+      if (!d.objectStoreNames.contains('words')) d.createObjectStore('words', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('sentences')) d.createObjectStore('sentences', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('settings')) d.createObjectStore('settings', { keyPath: 'key' });
     };
   });
 }
-
 async function requestPersistentStorage() {
-  if (navigator.storage && navigator.storage.persist) {
-    const isPersisted = await navigator.storage.persist();
-    return isPersisted;
-  }
+  if (navigator.storage && navigator.storage.persist) return await navigator.storage.persist();
   return false;
 }
-
-// ====== 3. РАБОТА СО СЛОВАМИ ======
-
-function getAllWords() {
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(['words'], 'readonly');
-    const store = transaction.objectStore('words');
-    const request = store.getAll();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+function getAll(store) {
+  return new Promise((res, rej) => {
+    const r = db.transaction([store], 'readonly').objectStore(store).getAll();
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+function put(store, obj) {
+  return new Promise((res, rej) => {
+    const r = db.transaction([store], 'readwrite').objectStore(store).put(obj);
+    r.onsuccess = () => res(); r.onerror = () => rej(r.error);
+  });
+}
+function clearStore(store) {
+  return new Promise((res, rej) => {
+    const r = db.transaction([store], 'readwrite').objectStore(store).clear();
+    r.onsuccess = () => res(); r.onerror = () => rej(r.error);
   });
 }
 
-function saveWord(word) {
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(['words'], 'readwrite');
-    const store = transaction.objectStore('words');
-    const request = store.put(word);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-  });
+// ====== 3. FSRS (ts-fsrs из vendor; desired retention 0.9) ======
+let scheduler = null;
+async function initFSRS() {
+  try {
+    if (typeof FSRS !== 'undefined' && FSRS.DefaultScheduler) {
+      scheduler = await FSRS.DefaultScheduler({ desiredRetention: 0.9 });
+      console.log('FSRS (ts-fsrs) готов');
+    }
+  } catch (e) { console.warn('FSRS не загрузился, включён запасной расчёт', e); }
 }
-
-// ====== 4. РАБОТА С ПРЕДЛОЖЕНИЯМИ ======
-
-function getAllSentences() {
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(['sentences'], 'readonly');
-    const store = transaction.objectStore('sentences');
-    const request = store.getAll();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+// Запасная таблица интервалов, если библиотека недоступна (приложение не должно падать)
+function fallbackRate(word, grade) {
+  const s = word.stability || 0;
+  let ns = grade === 'again' ? 0 : grade === 'hard' ? Math.max(1, s * 1.2) : grade === 'good' ? Math.max(1, s * 2.5) : Math.max(2, s * 4);
+  word.stability = Math.round(ns * 100) / 100;
+  word.difficulty = Math.min(10, (word.difficulty || 5) + (grade === 'again' ? 1 : grade === 'easy' ? -1 : 0));
+  return Math.max(1, Math.round(word.stability));
 }
-
-function saveSentence(sentence) {
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(['sentences'], 'readwrite');
-    const store = transaction.objectStore('sentences');
-    const request = store.put(sentence);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-  });
-}
-
-// ====== 5. ГЛАВНОЕ ПРАВИЛО ======
-
-function canShowSentence(sentence, currentWord, allWords) {
-  // 1. Склеенные части == тексту
-  const glued = sentence.parts.join('');
-  if (glued !== sentence.text) return false;
-
-  const wordMap = new Map(allWords.map(w => [w.hanzi, w]));
-  const punctuation = /[。，、；：！？""''（）【】《》…—\s]/;
-
-  // 2. Каждая часть — знак препинания, цифра или слово из базы
-  for (const part of sentence.parts) {
-    if (punctuation.test(part)) continue;
-    if (/^\d+$/.test(part)) continue;
-    if (!wordMap.has(part)) return false;
+async function applyGrade(word, gradeKey) {
+  const now = new Date();
+  const map = { again: 1, hard: 2, good: 3, easy: 4 };
+  if (scheduler && word.fsrs) {
+    try {
+      const out = scheduler.review({ card: word.fsrs, grade: map[gradeKey], now });
+      word.fsrs = out.card;
+      const st = out.card.state; // 0 New,1 Learning,2 Review,3 Relearning
+      const stab = out.card.stability || 0;
+      if (st === 0) word.fsrsState = 'new';
+      else if (st === 2 && stab >= 21) word.fsrsState = 'known';
+      else word.fsrsState = 'learning';
+      word.nextReview = (out.card.due ? out.card.due.toISOString().split('T')[0] : addDays(getTodayDate(), fallbackRate(word, gradeKey)));
+      word.reps = (word.reps || 0) + 1;
+      if (gradeKey === 'again') word.lapses = (word.lapses || 0) + 1;
+    } catch (e) { word.nextReview = addDays(getTodayDate(), fallbackRate(word, gradeKey)); }
+  } else {
+    word.nextReview = addDays(getTodayDate(), fallbackRate(word, gradeKey));
+    word.fsrsState = word.stability >= 21 ? 'known' : 'learning';
+    word.reps = (word.reps || 0) + 1;
+    if (gradeKey === 'again') word.lapses = (word.lapses || 0) + 1;
   }
+  word.history = word.history || [];
+  word.history.push({ date: now.toISOString(), rating: gradeKey });
+  await put('words', word);
+}
 
-  // 3. Все слова имеют статус new/learning/known (не unknown)
-  for (const part of sentence.parts) {
-    if (punctuation.test(part) || /^\d+$/.test(part)) continue;
-    const word = wordMap.get(part);
-    if (word.fsrsState === 'unknown') return false;
-  }
+// ====== 4. СТАРТОВЫЕ СЛОВА (со статусами, чтобы правило работало) ======
+function mk(id, hanzi, pinyin, translation, type, state) {
+  return { id, hanzi, pinyin, translation, hsk: 1, type, source: 'HSK1 (ИИ, не проверено)',
+    verified: false, dateAdded: getTodayDate(), fsrsState: state,
+    stability: state === 'known' ? 30 : state === 'learning' ? 3 : 0,
+    difficulty: 5, reps: 0, lapses: 0, fsrs: null,
+    nextReview: state === 'new' ? getTodayDate() : addDays(getTodayDate(), state === 'known' ? 30 : 3),
+    history: [] };
+}
+const STARTER_WORDS = [
+  // местоимения и частое — считаем уже известным (known)
+  mk(1,'我','wǒ','я','pronoun','known'), mk(2,'你','nǐ','ты','pronoun','known'),
+  mk(3,'他','tā','он','pronoun','known'), mk(4,'她','tā','она','pronoun','known'),
+  mk(5,'我们','wǒmen','мы','pronoun','known'), mk(7,'他们','tāmen','они','pronoun','known'),
+  mk(8,'这','zhè','этот','pronoun','known'), mk(9,'那','nà','тот','pronoun','known'),
+  mk(11,'谁','shuí','кто','pronoun','learning'), mk(12,'什么','shénme','что','pronoun','learning'),
+  // глаголы-связки и частые глаголы — known/learning
+  mk(41,'是','shì','быть','verb','known'), mk(42,'有','yǒu','иметь','known'),
+  mk(43,'看','kàn','смотреть','verb','known'), mk(45,'说','shuō','говорить','verb','known'),
+  mk(48,'吃','chī','есть (еду)','verb','known'), mk(49,'喝','hē','пить','verb','known'),
+  mk(51,'来','lái','приходить','verb','known'), mk(52,'做','zuò','делать','verb','known'),
+  mk(57,'学习','xuéxí','учиться','verb','known'), mk(59,'叫','jiào','называться','verb','known'),
+  mk(60,'认识','rènshi','знать (кого-л.)','verb','learning'),
+  // прилагательные — learning
+  mk(31,'好','hǎo','хороший','adjective','known'), mk(38,'高兴','gāoxìng','радостный','adjective','learning'),
+  mk(39,'漂亮','piàoliang','красивый','adjective','learning'), mk(40,'忙','máng','занятой','adjective','learning'),
+  mk(36,'冷','lěng','холодный','adjective','learning'), mk(37,'热','rè','горячий','adjective','learning'),
+  // числительные/вопросы — learning
+  mk(17,'一','yī','один','number','learning'), mk(26,'十','shí','десять','number','learning'),
+  mk(14,'几','jǐ','сколько','pronoun','learning'),
+  // грамматика — known
+  mk(61,'的','de','частица','particle','known'), mk(62,'了','le','частица','particle','known'),
+  mk(63,'吗','ma','вопрос','particle','known'), mk(64,'个','gè','счётное слово','measure','known'),
+  mk(65,'不','bù','не','adverb','known'), mk(66,'很','hěn','очень','adverb','known'),
+  mk(69,'在','zài','в/находиться','preposition','known'), mk(70,'和','hé','и/с','conjunction','known'),
+  // новые слова урока (new) — для них ищем предложение
+  mk(71,'学生','xuésheng','студент','noun','new'), mk(72,'老师','lǎoshī','учитель','noun','new'),
+  mk(73,'中文','zhōngwén','китайский язык','noun','new'), mk(74,'书','shū','книга','noun','new'),
+  mk(75,'水','shuǐ','вода','noun','new'), mk(76,'饭','fàn','еда/рис','noun','new'),
+  mk(77,'家','jiā','дом/семья','noun','new'), mk(78,'名字','míngzi','имя','noun','new'),
+  mk(79,'今天','jīntiān','сегодня','noun','new'), mk(80,'明天','míngtiān','завтра','noun','new'),
+  mk(81,'朋友','péngyou','друг','noun','new'), mk(82,'爱','ài','любить','verb','new'),
+  mk(83,'想','xiǎng','хотеть/думать','verb','new')
+];
 
-  // 4. Не больше одного new слова
+// ====== 5. СТАРТОВЫЕ ПРЕДЛОЖЕНИЯ (только слова из базы + пунктуация) ======
+function ms(id, text, parts, pinyin, translation) {
+  return { id, text, parts, pinyin, translation, source: 'ИИ, не проверено', verified: false, hidden: false };
+}
+const STARTER_SENTENCES = [
+  ms(1,'我是学生。',['我','是','学生','。'],'wǒ shì xuésheng.','Я студент.'),
+  ms(2,'你是老师吗？',['你','是','老师','吗','？'],'nǐ shì lǎoshī ma?','Ты учитель?'),
+  ms(3,'这是中文。',['这','是','中文','。'],'zhè shì zhōngwén.','Это китайский язык.'),
+  ms(4,'我有书。',['我','有','书','。'],'wǒ yǒu shū.','У меня есть книга.'),
+  ms(5,'他喝水。',['他','喝','水','。'],'tā hē shuǐ.','Он пьёт воду.'),
+  ms(6,'你吃饭。',['你','吃','饭','。'],'nǐ chī fàn.','Ты ешь.'),
+  ms(7,'他在家。',['他','在','家','。'],'tā zài jiā.','Он дома.'),
+  ms(8,'你叫什么名字？',['你','叫','什么','名字','？'],'nǐ jiào shénme míngzi?','Как тебя зовут?'),
+  ms(9,'今天冷。',['今天','冷','。'],'jīntiān lěng.','Сегодня холодно.'),
+  ms(10,'明天热。',['明天','热','。'],'míngtiān rè.','Завтра жарко.'),
+  ms(11,'我是朋友。',['我','是','朋友','。'],'wǒ shì péngyou.','Я друг.'),
+  ms(12,'爱中文。',['爱','中文','。'],'ài zhōngwén.','Люблю китайский.'),
+  ms(13,'想朋友。',['想','朋友','。'],'xiǎng péngyou.','Скучаю по другу.')
+];
+
+// ====== 6. ГЛАВНОЕ ПРАВИЛО ======
+const PUNCT = /[。，、；：！？“”‘’（）【】《》…—\s]/;
+function canShowSentence(sentence, currentWord, wordMap) {
+  if (sentence.parts.join('') !== sentence.text) return false; // склейка == тексту
   let newCount = 0;
   for (const part of sentence.parts) {
-    if (punctuation.test(part) || /^\d+$/.test(part)) continue;
-    const word = wordMap.get(part);
-    if (word.fsrsState === 'new') newCount++;
+    if (PUNCT.test(part) || /^\d+$/.test(part)) continue;
+    const w = wordMap.get(part);
+    if (!w) return false;                 // часть не слово из базы
+    if (w.fsrsState === 'unknown') return false; // только new/learning/known
+    if (w.fsrsState === 'new') newCount++;
   }
-  if (newCount > 1) return false;
-
-  // 5. На карточке слова X в предложении есть X
-  if (!sentence.parts.includes(currentWord.hanzi)) return false;
-
+  if (newCount > 1) return false;         // не больше одного нового
+  if (!sentence.parts.includes(currentWord.hanzi)) return false; // на карточке есть X
   return true;
 }
-
-function findSentenceForWord(wordId, allWords, allSentences) {
-  const word = allWords.find(w => w.id === wordId);
-  if (!word) return null;
-
-  for (const sentence of allSentences) {
-    if (canShowSentence(sentence, word, allWords)) {
-      return sentence;
-    }
-  }
+function findSentenceForWord(word, words, sentences) {
+  const map = new Map(words.map(w => [w.hanzi, w]));
+  for (const s of sentences) if (canShowSentence(s, word, map)) return s;
   return null;
 }
 
-// ====== 6. СТАРТОВЫЕ ДАННЫЕ ======
+// ====== 7. СОСТОЯНИЕ УРОКА ======
+let lessonQueue = [], lessonIndex = 0;
 
-const GRAMMAR_WORDS = [
-  { id: 61, hanzi: '的', pinyin: 'de', translation: 'частица притяж.', hsk: 1, type: 'particle', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 62, hanzi: '了', pinyin: 'le', translation: 'частица заверш.', hsk: 1, type: 'particle', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 63, hanzi: '吗', pinyin: 'ma', translation: 'вопрос. частица', hsk: 1, type: 'particle', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 64, hanzi: '个', pinyin: 'gè', translation: 'счётное слово', hsk: 1, type: 'measure', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 65, hanzi: '不', pinyin: 'bù', translation: 'не', hsk: 1, type: 'adverb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 66, hanzi: '很', pinyin: 'hěn', translation: 'очень', hsk: 1, type: 'adverb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 67, hanzi: '也', pinyin: 'yě', translation: 'тоже', hsk: 1, type: 'adverb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 68, hanzi: '都', pinyin: 'dōu', translation: 'все', hsk: 1, type: 'adverb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 69, hanzi: '在', pinyin: 'zài', translation: 'в, находиться', hsk: 1, type: 'preposition', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 70, hanzi: '和', pinyin: 'hé', translation: 'и, с', hsk: 1, type: 'conjunction', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] }
-];
+async function buildQueue() {
+  const words = await getAll('words');
+  const today = getTodayDate();
+  const due = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today);
+  const news = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown');
+  lessonQueue = (due.length ? due : news).slice(0, 40); // максимум 40 за подход
+  lessonIndex = 0;
+}
 
-const STARTER_WORDS = [
-  { id: 1, hanzi: '我', pinyin: 'wǒ', translation: 'я', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 2, hanzi: '你', pinyin: 'nǐ', translation: 'ты', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 3, hanzi: '他', pinyin: 'tā', translation: 'он', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 4, hanzi: '她', pinyin: 'tā', translation: 'она', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 5, hanzi: '我们', pinyin: 'wǒmen', translation: 'мы', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 6, hanzi: '你们', pinyin: 'nǐmen', translation: 'вы (мн.ч.)', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 7, hanzi: '他们', pinyin: 'tāmen', translation: 'они', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 8, hanzi: '这', pinyin: 'zhè', translation: 'этот', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 9, hanzi: '那', pinyin: 'nà', translation: 'тот', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 10, hanzi: '哪', pinyin: 'nǎ', translation: 'какой', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 11, hanzi: '谁', pinyin: 'shuí', translation: 'кто', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 12, hanzi: '什么', pinyin: 'shénme', translation: 'что', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 13, hanzi: '多少', pinyin: 'duōshao', translation: 'сколько', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 14, hanzi: '几', pinyin: 'jǐ', translation: 'сколько (до 10)', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 15, hanzi: '怎么', pinyin: 'zěnme', translation: 'как', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 16, hanzi: '怎么样', pinyin: 'zěnmeyàng', translation: 'как (оценка)', hsk: 1, type: 'pronoun', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 17, hanzi: '一', pinyin: 'yī', translation: 'один', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 18, hanzi: '二', pinyin: 'èr', translation: 'два', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 19, hanzi: '三', pinyin: 'sān', translation: 'три', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 20, hanzi: '四', pinyin: 'sì', translation: 'четыре', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 21, hanzi: '五', pinyin: 'wǔ', translation: 'пять', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 22, hanzi: '六', pinyin: 'liù', translation: 'шесть', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 23, hanzi: '七', pinyin: 'qī', translation: 'семь', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 24, hanzi: '八', pinyin: 'bā', translation: 'восемь', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 25, hanzi: '九', pinyin: 'jiǔ', translation: 'девять', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 26, hanzi: '十', pinyin: 'shí', translation: 'десять', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 27, hanzi: '百', pinyin: 'bǎi', translation: 'сто', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 28, hanzi: '零', pinyin: 'líng', translation: 'ноль', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 29, hanzi: '两', pinyin: 'liǎng', translation: 'два (перед счётным словом)', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 30, hanzi: '第', pinyin: 'dì', translation: '-ый (порядковый)', hsk: 1, type: 'number', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 31, hanzi: '好', pinyin: 'hǎo', translation: 'хороший', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 32, hanzi: '大', pinyin: 'dà', translation: 'большой', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 33, hanzi: '小', pinyin: 'xiǎo', translation: 'маленький', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 34, hanzi: '多', pinyin: 'duō', translation: 'много', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 35, hanzi: '少', pinyin: 'shǎo', translation: 'мало', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 36, hanzi: '冷', pinyin: 'lěng', translation: 'холодный', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 37, hanzi: '热', pinyin: 'rè', translation: 'горячий', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 38, hanzi: '高兴', pinyin: 'gāoxìng', translation: 'радостный', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 39, hanzi: '漂亮', pinyin: 'piàoliang', translation: 'красивый', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 40, hanzi: '忙', pinyin: 'máng', translation: 'занятой', hsk: 1, type: 'adjective', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 41, hanzi: '是', pinyin: 'shì', translation: 'быть, являться', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 42, hanzi: '有', pinyin: 'yǒu', translation: 'иметь', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 43, hanzi: '看', pinyin: 'kàn', translation: 'смотреть', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 44, hanzi: '听', pinyin: 'tīng', translation: 'слушать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 45, hanzi: '说', pinyin: 'shuō', translation: 'говорить', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 46, hanzi: '读', pinyin: 'dú', translation: 'читать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 47, hanzi: '写', pinyin: 'xiě', translation: 'писать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 48, hanzi: '吃', pinyin: 'chī', translation: 'есть', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 49, hanzi: '喝', pinyin: 'hē', translation: 'пить', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 50, hanzi: '去', pinyin: 'qù', translation: 'идти', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 51, hanzi: '来', pinyin: 'lái', translation: 'приходить', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 52, hanzi: '做', pinyin: 'zuò', translation: 'делать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 53, hanzi: '买', pinyin: 'mǎi', translation: 'покупать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 54, hanzi: '开', pinyin: 'kāi', translation: 'открывать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 55, hanzi: '坐', pinyin: 'zuò', translation: 'сидеть', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 56, hanzi: '住', pinyin: 'zhù', translation: 'жить', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 57, hanzi: '学习', pinyin: 'xuéxí', translation: 'учиться', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 58, hanzi: '工作', pinyin: 'gōngzuò', translation: 'работать', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 59, hanzi: '叫', pinyin: 'jiào', translation: 'называться', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] },
-  { id: 60, hanzi: '认识', pinyin: 'rènshi', translation: 'знать (человека)', hsk: 1, type: 'verb', source: 'HSK1', verified: false, dateAdded: getTodayDate(), fsrsState: 'unknown', history: [] }
-].concat(GRAMMAR_WORDS);
-
-const STARTER_SENTENCES = [
-  { id: 1, text: '你好。', parts: ['你好', '。'], pinyin: 'nǐ hǎo.', translation: 'Привет.', source: 'HSK1', verified: false, hidden: false },
-  { id: 2, text: '谢谢。', parts: ['谢谢', '。'], pinyin: 'xièxie.', translation: 'Спасибо.', source: 'HSK1', verified: false, hidden: false },
-  { id: 3, text: '再见。', parts: ['再见', '。'], pinyin: 'zàijiàn.', translation: 'До свидания.', source: 'HSK1', verified: false, hidden: false },
-  { id: 4, text: '我是学生。', parts: ['我', '是', '学生', '。'], pinyin: 'wǒ shì xuésheng.', translation: 'Я студент.', source: 'HSK1', verified: false, hidden: false },
-  { id: 5, text: '你是老师吗？', parts: ['你', '是', '老师', '吗', '？'], pinyin: 'nǐ shì lǎoshī ma?', translation: 'Ты учитель?', source: 'HSK1', verified: false, hidden: false },
-  { id: 6, text: '他很好。', parts: ['他', '很', '好', '。'], pinyin: 'tā hěn hǎo.', translation: 'Он хороший.', source: 'HSK1', verified: false, hidden: false },
-  { id: 7, text: '她很漂亮。', parts: ['她', '很', '漂亮', '。'], pinyin: 'tā hěn piàoliang.', translation: 'Она красивая.', source: 'HSK1', verified: false, hidden: false },
-  { id: 8, text: '我们学习中文。', parts: ['我们', '学习', '中文', '。'], pinyin: 'wǒmen xuéxí zhōngwén.', translation: 'Мы учим китайский.', source: 'HSK1', verified: false, hidden: false },
-  { id: 9, text: '你们工作吗？', parts: ['你们', '工作', '吗', '？'], pinyin: 'nǐmen gōngzuò ma?', translation: 'Вы работаете?', source: 'HSK1', verified: false, hidden: false },
-  { id: 10, text: '他们很忙。', parts: ['他们', '很', '忙', '。'], pinyin: 'tāmen hěn máng.', translation: 'Они заняты.', source: 'HSK1', verified: false, hidden: false },
-  { id: 11, text: '这是什么？', parts: ['这', '是', '什么', '？'], pinyin: 'zhè shì shénme?', translation: 'Что это?', source: 'HSK1', verified: false, hidden: false },
-  { id: 12, text: '那是书。', parts: ['那', '是', '书', '。'], pinyin: 'nà shì shū.', translation: 'То книга.', source: 'HSK1', verified: false, hidden: false },
-  { id: 13, text: '你是谁？', parts: ['你', '是', '谁', '？'], pinyin: 'nǐ shì shuí?', translation: 'Кто ты?', source: 'HSK1', verified: false, hidden: false },
-  { id: 14, text: '我有一本书。', parts: ['我', '有', '一', '本', '书', '。'], pinyin: 'wǒ yǒu yī běn shū.', translation: 'У меня есть книга.', source: 'HSK1', verified: false, hidden: false },
-  { id: 15, text: '他有两个苹果。', parts: ['他', '有', '两', '个', '苹果', '。'], pinyin: 'tā yǒu liǎng gè píngguǒ.', translation: 'У него два яблока.', source: 'HSK1', verified: false, hidden: false },
-  { id: 16, text: '我看书。', parts: ['我', '看', '书', '。'], pinyin: 'wǒ kàn shū.', translation: 'Я читаю книгу.', source: 'HSK1', verified: false, hidden: false },
-  { id: 17, text: '你听音乐吗？', parts: ['你', '听', '音乐', '吗', '？'], pinyin: 'nǐ tīng yīnyuè ma?', translation: 'Ты слушаешь музыку?', source: 'HSK1', verified: false, hidden: false },
-  { id: 18, text: '他说中文。', parts: ['他', '说', '中文', '。'], pinyin: 'tā shuō zhōngwén.', translation: 'Он говорит по-китайски.', source: 'HSK1', verified: false, hidden: false },
-  { id: 19, text: '我吃饭。', parts: ['我', '吃', '饭', '。'], pinyin: 'wǒ chī fàn.', translation: 'Я ем.', source: 'HSK1', verified: false, hidden: false },
-  { id: 20, text: '你喝水吗？', parts: ['你', '喝', '水', '吗', '？'], pinyin: 'nǐ hē shuǐ ma?', translation: 'Ты пьёшь воду?', source: 'HSK1', verified: false, hidden: false },
-  { id: 21, text: '我去学校。', parts: ['我', '去', '学校', '。'], pinyin: 'wǒ qù xuéxiào.', translation: 'Я иду в школу.', source: 'HSK1', verified: false, hidden: false },
-  { id: 22, text: '他来了。', parts: ['他', '来', '了', '。'], pinyin: 'tā lái le.', translation: 'Он пришёл.', source: 'HSK1', verified: false, hidden: false },
-  { id: 23, text: '我做作业。', parts: ['我', '做', '作业', '。'], pinyin: 'wǒ zuò zuòyè.', translation: 'Я делаю домашнее задание.', source: 'HSK1', verified: false, hidden: false },
-  { id: 24, text: '你买东西吗？', parts: ['你', '买', '东西', '吗', '？'], pinyin: 'nǐ mǎi dōngxi ma?', translation: 'Ты покупаешь вещи?', source: 'HSK1', verified: false, hidden: false },
-  { id: 25, text: '我住在北京。', parts: ['我', '住', '在', '北京', '。'], pinyin: 'wǒ zhù zài běijīng.', translation: 'Я живу в Пекине.', source: 'HSK1', verified: false, hidden: false },
-  { id: 26, text: '他和我去。', parts: ['他', '和', '我', '去', '。'], pinyin: 'tā hé wǒ qù.', translation: 'Он идёт со мной.', source: 'HSK1', verified: false, hidden: false },
-  { id: 27, text: '我不忙。', parts: ['我', '不', '忙', '。'], pinyin: 'wǒ bù máng.', translation: 'Я не занят.', source: 'HSK1', verified: false, hidden: false },
-  { id: 28, text: '她也很高兴。', parts: ['她', '也', '很', '高兴', '。'], pinyin: 'tā yě hěn gāoxìng.', translation: 'Она тоже рада.', source: 'HSK1', verified: false, hidden: false },
-  { id: 29, text: '我们都学习。', parts: ['我们', '都', '学习', '。'], pinyin: 'wǒmen dōu xuéxí.', translation: 'Мы все учимся.', source: 'HSK1', verified: false, hidden: false },
-  { id: 30, text: '今天很冷。', parts: ['今天', '很', '冷', '。'], pinyin: 'jīntiān hěn lěng.', translation: 'Сегодня холодно.', source: 'HSK1', verified: false, hidden: false },
-  { id: 31, text: '明天很热。', parts: ['明天', '很', '热', '。'], pinyin: 'míngtiān hěn rè.', translation: 'Завтра жарко.', source: 'HSK1', verified: false, hidden: false },
-  { id: 32, text: '这本书很大。', parts: ['这', '本', '书', '很', '大', '。'], pinyin: 'zhè běn shū hěn dà.', translation: 'Эта книга большая.', source: 'HSK1', verified: false, hidden: false },
-  { id: 33, text: '那个房子很小。', parts: ['那', '个', '房子', '很', '小', '。'], pinyin: 'nà gè fángzi hěn xiǎo.', translation: 'Тот дом маленький.', source: 'HSK1', verified: false, hidden: false },
-  { id: 34, text: '我认识他。', parts: ['我', '认识', '他', '。'], pinyin: 'wǒ rènshi tā.', translation: 'Я его знаю.', source: 'HSK1', verified: false, hidden: false },
-  { id: 35, text: '你叫什么名字？', parts: ['你', '叫', '什么', '名字', '？'], pinyin: 'nǐ jiào shénme míngzi?', translation: 'Как тебя зовут?', source: 'HSK1', verified: false, hidden: false },
-  { id: 36, text: '我叫小明。', parts: ['我', '叫', '小明', '。'], pinyin: 'wǒ jiào xiǎomíng.', translation: 'Меня зовут Сяо Мин.', source: 'HSK1', verified: false, hidden: false },
-  { id: 37, text: '一，二，三。', parts: ['一', '，', '二', '，', '三', '。'], pinyin: 'yī, èr, sān.', translation: 'Один, два, три.', source: 'HSK1', verified: false, hidden: false },
-  { id: 38, text: '十个人。', parts: ['十', '个', '人', '。'], pinyin: 'shí gè rén.', translation: 'Десять человек.', source: 'HSK1', verified: false, hidden: false },
-  { id: 39, text: '一百块钱。', parts: ['一', '百', '块', '钱', '。'], pinyin: 'yī bǎi kuài qián.', translation: 'Сто юаней.', source: 'HSK1', verified: false, hidden: false },
-  { id: 40, text: '零度。', parts: ['零', '度', '。'], pinyin: 'líng dù.', translation: 'Ноль градусов.', source: 'HSK1', verified: false, hidden: false },
-  { id: 41, text: '第一。', parts: ['第', '一', '。'], pinyin: 'dì yī.', translation: 'Первый.', source: 'HSK1', verified: false, hidden: false },
-  { id: 42, text: '多少个人？', parts: ['多少', '个', '人', '？'], pinyin: 'duōshao gè rén?', translation: 'Сколько человек?', source: 'HSK1', verified: false, hidden: false },
-  { id: 43, text: '几个人？', parts: ['几', '个', '人', '？'], pinyin: 'jǐ gè rén?', translation: 'Сколько человек (до 10)?', source: 'HSK1', verified: false, hidden: false },
-  { id: 44, text: '怎么样？', parts: ['怎么样', '？'], pinyin: 'zěnmeyàng?', translation: 'Как дела?', source: 'HSK1', verified: false, hidden: false },
-  { id: 45, text: '怎么做？', parts: ['怎么', '做', '？'], pinyin: 'zěnme zuò?', translation: 'Как делать?', source: 'HSK1', verified: false, hidden: false },
-  { id: 46, text: '我的书。', parts: ['我', '的', '书', '。'], pinyin: 'wǒ de shū.', translation: 'Моя книга.', source: 'HSK1', verified: false, hidden: false },
-  { id: 47, text: '你的笔。', parts: ['你', '的', '笔', '。'], pinyin: 'nǐ de bǐ.', translation: 'Твоя ручка.', source: 'HSK1', verified: false, hidden: false },
-  { id: 48, text: '他的车。', parts: ['他', '的', '车', '。'], pinyin: 'tā de chē.', translation: 'Его машина.', source: 'HSK1', verified: false, hidden: false },
-  { id: 49, text: '她的衣服。', parts: ['她', '的', '衣服', '。'], pinyin: 'tā de yīfu.', translation: 'Её одежда.', source: 'HSK1', verified: false, hidden: false },
-  { id: 50, text: '我们的老师。', parts: ['我们', '的', '老师', '。'], pinyin: 'wǒmen de lǎoshī.', translation: 'Наш учитель.', source: 'HSK1', verified: false, hidden: false }
-];
-
-// ====== 7. ЭКРАНЫ ======
-
-function showScreen(screenName) {
+// ====== 8. ЭКРАНЫ ======
+function showScreen(name) {
   const app = document.getElementById('app');
   app.innerHTML = '';
-
-  if (screenName === 'today') {
-    showTodayScreen(app);
-  } else if (screenName === 'words') {
-    showWordsScreen(app);
-  } else if (screenName === 'lesson') {
-    showLessonScreen(app);
-  }
+  if (name === 'today') showToday(app);
+  else if (name === 'words') showWords(app);
+  else if (name === 'lesson') showLesson(app);
 }
 
-async function showTodayScreen(app) {
-  app.innerHTML = '<h2>Сегодня</h2><p>Загрузка...</p>';
-
-  const words = await getAllWords();
-  const newWords = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown');
-  const reviewWords = words.filter(w => w.fsrsState === 'learning' || w.fsrsState === 'known');
-
+async function showToday(app) {
+  const words = await getAll('words');
+  const today = getTodayDate();
+  const newCount = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown').length;
+  const dueCount = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today).length;
+  const knownCount = words.filter(w => w.fsrsState === 'known').length;
   app.innerHTML = `
     <h2>Сегодня</h2>
-    <div style="margin: 20px 0;">
-      <p><strong>Новых слов:</strong> ${newWords.length}</p>
-      <p><strong>На повторении:</strong> ${reviewWords.length}</p>
+    <div style="margin:16px 0;">
+      <p><strong>Новых слов:</strong> ${newCount}</p>
+      <p><strong>На повторении сейчас:</strong> ${dueCount}</p>
+      <p><strong>Знаю (known):</strong> ${knownCount}</p>
     </div>
     <button onclick="startLesson()">Начать урок</button>
-    <button onclick="showScreen('words')">Мои слова</button>
-  `;
+    <button onclick="showScreen('words')">Мои слова</button>`;
 }
 
-async function showWordsScreen(app) {
-  app.innerHTML = '<h2>Мои слова</h2><p>Загрузка...</p>';
-
-  const words = await getAllWords();
-
-  let html = '<h2>Мои слова</h2>';
-  html += `<p>Всего слов: ${words.length}</p>`;
-  html += '<div style="margin-top: 20px;">';
-
-  words.forEach(word => {
-    html += `
-      <div style="border: 1px solid #ddd; padding: 10px; margin: 10px 0; border-radius: 8px;">
-        <div style="font-size: 24px; font-weight: bold;">${word.hanzi}</div>
-        <div style="color: #666;">${word.pinyin}</div>
-        <div>${word.translation}</div>
-        <div style="font-size: 12px; color: #999; margin-top: 5px;">
-          Статус: ${word.fsrsState} | HSK: ${word.hsk}
-        </div>
-      </div>
-    `;
+async function showWords(app) {
+  const words = await getAll('words');
+  let h = `<h2>Мои слова</h2><p>Всего: ${words.length}</p><div style="margin-top:16px;">`;
+  words.forEach(w => {
+    const color = w.fsrsState === 'known' ? '#28a745' : w.fsrsState === 'learning' ? '#fd7e14' : '#6c757d';
+    h += `<div style="border:1px solid #ddd;padding:10px;margin:8px 0;border-radius:8px;">
+      <div style="font-size:24px;font-weight:bold;">${w.hanzi}</div>
+      <div style="color:#666;">${w.pinyin}</div>
+      <div>${w.translation}</div>
+      <div style="font-size:12px;color:${color};margin-top:4px;">Статус: ${w.fsrsState} · след.: ${w.nextReview}</div>
+    </div>`;
   });
-
-  html += '</div>';
-  html += '<button onclick="showScreen(\'today\')">Назад</button>';
-
-  app.innerHTML = html;
+  h += `</div><button onclick="showScreen('today')">Назад</button>`;
+  app.innerHTML = h;
 }
 
-async function showLessonScreen(app) {
-  app.innerHTML = '<h2>Урок</h2><p>Загрузка...</p>';
+async function showLesson(app) {
+  if (!lessonQueue.length) await buildQueue();
+  if (lessonQueue.length === 0) { app.innerHTML = '<h2>Урок</h2><p>На сегодня всё повторено 🎉</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
+  if (lessonIndex >= lessonQueue.length) { app.innerHTML = '<h2>Урок</h2><p>Подход завершён!</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
 
-  const words = await getAllWords();
-  const sentences = await getAllSentences();
+  const words = await getAll('words');
+  const sentences = await getAll('sentences');
+  const word = words.find(w => w.id === lessonQueue[lessonIndex].id);
+  const sentence = findSentenceForWord(word, words, sentences);
 
-  // Берём первое новое слово для демонстрации
-  const newWords = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown');
-  if (newWords.length === 0) {
-    app.innerHTML = '<h2>Урок</h2><p>Нет новых слов.</p><button onclick="showScreen(\'today\')">Назад</button>';
-    return;
-  }
-
-  const currentWord = newWords[0];
-  const sentence = findSentenceForWord(currentWord.id, words, sentences);
-
-  let html = '<h2>Урок</h2>';
-  html += '<div style="text-align: center; margin: 30px 0;">';
-  html += `<div style="font-size: 48px; font-weight: bold;">${currentWord.hanzi}</div>`;
-  html += `<div style="color: #666; font-size: 20px;">${currentWord.pinyin}</div>`;
-  html += `<div style="margin-top: 10px;">${currentWord.translation}</div>`;
-  html += '</div>';
+  let h = `<h2>Урок <span style="font-size:14px;color:#888;">(${lessonIndex + 1}/${lessonQueue.length})</span></h2>`;
+  h += `<div style="text-align:center;margin:24px 0;">
+      <div style="font-size:48px;font-weight:bold;">${word.hanzi}</div>
+      <div style="color:#666;font-size:20px;">${word.pinyin}</div>
+      <div style="margin-top:8px;">${word.translation}</div>
+      <div style="font-size:12px;color:#999;margin-top:4px;">статус: ${word.fsrsState} · ${word.source}</div>
+    </div>`;
 
   if (sentence) {
-    html += '<div style="background: #f0f0f0; padding: 15px; border-radius: 8px; margin: 20px 0;">';
-    html += '<div style="font-size: 18px; margin-bottom: 10px;">Пример в предложении:</div>';
-    html += '<div style="font-size: 20px;">';
-    sentence.parts.forEach(part => {
-      if (part === currentWord.hanzi) {
-        html += `<span style="background: yellow; padding: 2px 4px;">${part}</span>`;
-      } else {
-        html += part;
-      }
+    h += `<div style="background:#eef6ff;padding:14px;border-radius:8px;margin:16px 0;">
+      <div style="font-size:13px;color:#2563eb;margin-bottom:8px;">Предложение из ваших слов:</div>
+      <div style="font-size:22px;">`;
+    sentence.parts.forEach(p => {
+      h += p === word.hanzi ? `<span style="background:yellow;padding:2px 4px;border-radius:4px;">${p}</span>` : p;
     });
-    html += '</div>';
-    html += `<div style="color: #666; margin-top: 10px;">${sentence.pinyin}</div>`;
-    html += `<div style="margin-top: 5px;">${sentence.translation}</div>`;
-    html += '</div>';
+    h += `</div><div style="color:#666;margin-top:8px;">${sentence.pinyin}</div>
+      <div style="margin-top:4px;">${sentence.translation}</div></div>`;
   } else {
-    html += '<div style="background: #fff3cd; padding: 15px; border-radius: 8px; margin: 20px 0;">';
-    html += '<div>Пока нет предложения только из ваших слов</div>';
-    html += '<button style="margin-top: 10px;">Добавить своё</button>';
-    html += '<button style="margin-top: 10px;">Составить с ИИ</button>';
-    html += '<button style="margin-top: 10px;">Показать с незнакомыми</button>';
-    html += '</div>';
+    h += `<div style="background:#fff3cd;padding:14px;border-radius:8px;margin:16px 0;">
+      <div>Пока нет предложения только из ваших слов</div>
+      <button onclick="alert('Добавление своего — на Этапе 6')">Добавить своё</button>
+      <button onclick="alert('Составление с ИИ — вне приложения (ТЗ: без чата с ИИ внутри)')">Составить с ИИ</button>
+      <button onclick="alert('Показ с незнакомыми — на Этапе 4')">Показать с незнакомыми</button>
+    </div>`;
   }
 
-  html += '<div style="margin-top: 30px;">';
-  html += '<button style="background: #dc3545;">Снова</button>';
-  html += '<button style="background: #fd7e14;">Трудно</button>';
-  html += '<button style="background: #28a745;">Хорошо</button>';
-  html += '<button style="background: #17a2b8;">Легко</button>';
-  html += '</div>';
-  html += '<button onclick="showScreen(\'today\')">Назад</button>';
-
-  app.innerHTML = html;
+  h += `<div style="margin-top:24px;">
+      <button style="background:#dc3545;" onclick="doRate('again')">Снова</button>
+      <button style="background:#fd7e14;" onclick="doRate('hard')">Трудно</button>
+      <button style="background:#28a745;" onclick="doRate('good')">Хорошо</button>
+      <button style="background:#17a2b8;" onclick="doRate('easy')">Легко</button>
+      <button style="background:#6c757d;" onclick="markKnown()">Уже знаю</button>
+      <button onclick="showScreen('today')">Назад</button>
+    </div>`;
+  app.innerHTML = h;
 }
 
-async function startLesson() {
-  showScreen('lesson');
+async function doRate(g) {
+  const words = await getAll('words');
+  const word = words.find(w => w.id === lessonQueue[lessonIndex].id);
+  await applyGrade(word, g);
+  lessonIndex++;
+  showLesson(document.getElementById('app'));
 }
+async function markKnown() {
+  const words = await getAll('words');
+  const word = words.find(w => w.id === lessonQueue[lessonIndex].id);
+  word.fsrsState = 'known';
+  word.stability = 21;
+  word.nextReview = addDays(getTodayDate(), 3 + Math.floor(Math.random() * 5)); // 3–7 дней
+  word.history = word.history || [];
+  word.history.push({ date: new Date().toISOString(), rating: 'manual_known' });
+  await put('words', word);
+  lessonIndex++;
+  showLesson(document.getElementById('app'));
+}
+async function startLesson() { await buildQueue(); showScreen('lesson'); }
 
-// ====== 8. ИНИЦИАЛИЗАЦИЯ ======
-
+// ====== 9. ИНИЦИАЛИЗАЦИЯ ======
+async function seedIfEmpty() {
+  const words = await getAll('words');
+  if (words.length === 0) {
+    for (const w of STARTER_WORDS) await put('words', w);
+    for (const s of STARTER_SENTENCES) await put('sentences', s);
+  }
+}
 async function initApp() {
   const statusMsg = document.getElementById('status-message');
   const errorMsg = document.getElementById('error-message');
-
   try {
     await initDB();
     await requestPersistentStorage();
-
-    const words = await getAllWords();
-    if (words.length === 0) {
-      for (const word of STARTER_WORDS) {
-        await saveWord(word);
-      }
-    }
-
-    const sentences = await getAllSentences();
-    if (sentences.length === 0) {
-      for (const sentence of STARTER_SENTENCES) {
-        await saveSentence(sentence);
-      }
-    }
-
-    statusMsg.textContent = `Готово! Слов: ${words.length || STARTER_WORDS.length}, Предложений: ${sentences.length || STARTER_SENTENCES.length}`;
+    await initFSRS();
+    await seedIfEmpty();
+    const w = await getAll('words'), s = await getAll('sentences');
+    statusMsg.textContent = `Готово! Слов: ${w.length}, Предложений: ${s.length}`;
     statusMsg.style.display = 'block';
-
-    setTimeout(() => showScreen('today'), 1000);
-
-  } catch (error) {
-    errorMsg.textContent = 'Ошибка: ' + error.message;
+    setTimeout(() => showScreen('today'), 800);
+  } catch (e) {
+    errorMsg.textContent = 'Ошибка: ' + e.message;
     errorMsg.style.display = 'block';
   }
 }
-
 document.addEventListener('DOMContentLoaded', initApp);
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/chinese-pwa/sw.js')
-      .then(reg => console.log('SW:', reg.scope))
-      .catch(err => console.error('SW ошибка:', err));
+      .then(r => console.log('SW:', r.scope)).catch(e => console.error('SW:', e));
   });
 }
