@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Генератор иконок для PWA</title>
+<style>
+  body { font-family: sans-serif; padding: 24px; text-align: center; }
+  button { display: block; width: 80%; margin: 12px auto; padding: 14px;
+           font-size: 16px; background: #2563eb; color: #fff;
+           border: none; border-radius: 8px; cursor: pointer; }
+  canvas { display: none; }
+</style>
+</head>
+<body>
+  <h2>Генератор иконок для PWA</h2>
+  <p>Нажмите обе кнопки по очереди и сохраните появившиеся файлы.</p>
+  <button onclick="makeIcon(192)">Скачать icon-192.png</button>
+  <button onclick="makeIcon(512)">Скачать icon-512.png</button>
+  <canvas id="c" width="512" height="512"></canvas>
+  <script>
+    function makeIcon(size) {
+      const canvas = document.getElementById('c');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#2563eb';
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = Math.round(size * 0.5) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('汉', size / 2, size / 2 + size * 0.05);
+      canvas.toBlob(function (blob) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'icon-' + size + '.png';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 'image/png');
+    }
+  </script>
+</body>
+</html>
