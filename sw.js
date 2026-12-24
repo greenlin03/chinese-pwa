@@ -1,11 +1,12 @@
-const CACHE_NAME = 'chinese-pwa-v7';
+const CACHE_NAME = 'chinese-pwa-v8';
 const ASSETS_TO_CACHE = [
   '/chinese-pwa/',
   '/chinese-pwa/index.html',
   '/chinese-pwa/style.css',
   '/chinese-pwa/app.js',
   '/chinese-pwa/manifest.json',
-  '/chinese-pwa/vendor/ts-fsrs.umd.js'
+  '/chinese-pwa/vendor/ts-fsrs.umd.js',
+  '/chinese-pwa/vendor/hanzi-writer.min.js'
 ];
 
 self.addEventListener('install', (event) => {
