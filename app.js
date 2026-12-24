@@ -1,4 +1,4 @@
-// ====== 1. УТИЛИТЫ: день начинается в 04:00 ======
+// ====== 1. УТИЛИТЫ ======
 function getTodayDate() {
   const now = new Date();
   const adjusted = new Date(now.getTime() - 4 * 60 * 60 * 1000);
@@ -15,7 +15,7 @@ function daysBetween(d1, d2) {
   return Math.floor((b - a) / (1000 * 60 * 60 * 24));
 }
 
-// ====== 2. ИНДЕКСИРОВАННАЯ БАЗА ======
+// ====== 2. БАЗА ДАННЫХ ======
 const DB_NAME = 'ChinesePWA_DB';
 const DB_VERSION = 3;
 let db = null;
@@ -107,7 +107,88 @@ async function applyGrade(word, gradeKey) {
   await put('words', word);
 }
 
-// ====== 4. СТАРТОВЫЕ ДАННЫЕ ======
+// ====== 4. ЗВУК ======
+function speak(text, rate = 1.0) {
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'zh-CN';
+    utterance.rate = rate;
+    window.speechSynthesis.speak(utterance);
+  } else {
+    alert('Ваш браузер не поддерживает озвучку');
+  }
+}
+
+// ====== 5. ЧЕРТЫ (hanzi-writer) ======
+let writerInstance = null;
+function showStrokes(hanzi, containerId) {
+  if (typeof HanziWriter === 'undefined') {
+    alert('Библиотека черт не загружена');
+    return;
+  }
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.innerHTML = '';
+  writerInstance = HanziWriter.create(containerId, hanzi, {
+    width: 200,
+    height: 200,
+    padding: 5,
+    showOutline: true,
+    strokeAnimationSpeed: 1,
+    delayBetweenStrokes: 200
+  });
+  writerInstance.animateCharacter();
+}
+
+// ====== 6. ЗАПИСЬ ГОЛОСА ======
+let mediaRecorder = null;
+let audioChunks = [];
+let audioBlob = null;
+let audioUrl = null;
+
+async function startRecording() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert('Запись голоса не поддерживается');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream);
+    audioChunks = [];
+    mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
+    mediaRecorder.onstop = () => {
+      audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+      audioUrl = URL.createObjectURL(audioBlob);
+      const audio = document.getElementById('recorded-audio');
+      if (audio) {
+        audio.src = audioUrl;
+        audio.style.display = 'block';
+      }
+      stream.getTracks().forEach(t => t.stop());
+    };
+    mediaRecorder.start();
+    const btn = document.getElementById('record-btn');
+    if (btn) {
+      btn.textContent = 'Остановить';
+      btn.onclick = stopRecording;
+    }
+  } catch (e) {
+    alert('Ошибка доступа к микрофону: ' + e.message);
+  }
+}
+function stopRecording() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop();
+    const btn = document.getElementById('record-btn');
+    if (btn) {
+      btn.textContent = 'Записать';
+      btn.onclick = startRecording;
+    }
+  }
+}
+
+// ====== 7. СТАРТОВЫЕ ДАННЫЕ ======
 function mk(id, hanzi, pinyin, translation, type, state) {
   return { id, hanzi, pinyin, translation, hsk: 1, type, source: 'HSK1 (ИИ, не проверено)',
     verified: false, dateAdded: getTodayDate(), fsrsState: state,
@@ -164,7 +245,7 @@ const STARTER_SENTENCES = [
   ms(13,'想朋友。',['想','朋友','。'],'xiǎng péngyou.','Скучаю по другу.')
 ];
 
-// ====== 5. ГЛАВНОЕ ПРАВИЛО ======
+// ====== 8. ГЛАВНОЕ ПРАВИЛО ======
 const PUNCT = /[。，、；：！？""''（）【】《》…—\s]/;
 function canShowSentence(sentence, currentWord, wordMap) {
   if (sentence.parts.join('') !== sentence.text) return false;
@@ -186,14 +267,13 @@ function findSentenceForWord(word, words, sentences) {
   return null;
 }
 
-// ====== 6. ЛИМИТЫ ДНЯ И ТОРМОЗ ======
+// ====== 9. ЛИМИТЫ ======
 async function getDailyStats() {
   const today = getTodayDate();
   const lastActive = await getSetting('lastActiveDate', null);
   const newToday = await getSetting('newToday', 0);
   const reviewToday = await getSetting('reviewToday', 0);
   const dayCount = await getSetting('dayCount', 0);
-  // Сброс после перерыва >= 2 дней
   if (lastActive && daysBetween(lastActive, today) >= 2) {
     await setSetting('newToday', 0);
     await setSetting('reviewToday', 0);
@@ -222,7 +302,7 @@ function checkBrake(reviewCount) {
   return { brake: false, message: null };
 }
 
-// ====== 7. СОСТОЯНИЕ УРОКА ======
+// ====== 10. СОСТОЯНИЕ УРОКА ======
 let lessonQueue = [], lessonIndex = 0, lessonMode = 'normal';
 
 async function buildQueue(mode = 'normal') {
@@ -233,10 +313,8 @@ async function buildQueue(mode = 'normal') {
   const limit = await getDailyLimit();
   
   if (mode === 'five-minutes') {
-    // Только срочные повторения (nextReview <= сегодня)
     lessonQueue = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today).slice(0, 40);
   } else {
-    // Обычный режим: лимит новых + все просроченные повторения
     const news = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown').slice(0, limit - stats.newToday);
     const due = words.filter(w => w.fsrsState !== 'known' && w.fsrsState !== 'new' && (w.nextReview || '') <= today);
     lessonQueue = [...news, ...due].slice(0, 40);
@@ -244,7 +322,7 @@ async function buildQueue(mode = 'normal') {
   lessonIndex = 0;
 }
 
-// ====== 8. ЭКРАНЫ ======
+// ====== 11. ЭКРАНЫ ======
 function showScreen(name) {
   const app = document.getElementById('app');
   app.innerHTML = '';
@@ -314,6 +392,20 @@ async function showLesson(app) {
       <div style="font-size:12px;color:#999;margin-top:4px;">статус: ${word.fsrsState} · ${word.source}</div>
     </div>`;
 
+  // Кнопки звука, черт, записи
+  h += `<div style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;">
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 1.0)">🔊 Слушать</button>
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.7)">🐢 Медленно</button>
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="showStrokes('${word.hanzi}', 'strokes-container')">✍️ Черты</button>
+      <button id="record-btn" style="flex:1;min-width:100px;background:#6f42c1;" onclick="startRecording()">🎤 Записать</button>
+    </div>`;
+  
+  // Контейнер для черт
+  h += `<div id="strokes-container" style="text-align:center;margin:16px 0;"></div>`;
+  
+  // Аудиоплеер для записи
+  h += `<audio id="recorded-audio" controls style="display:none;width:100%;margin:16px 0;"></audio>`;
+
   if (sentence) {
     h += `<div style="background:#eef6ff;padding:14px;border-radius:8px;margin:16px 0;">
       <div style="font-size:13px;color:#2563eb;margin-bottom:8px;">Предложение из ваших слов:</div>
@@ -356,6 +448,10 @@ async function showFiveMinutes(app) {
       <div style="font-size:48px;font-weight:bold;">${word.hanzi}</div>
       <div style="color:#666;font-size:20px;">${word.pinyin}</div>
       <div style="margin-top:8px;">${word.translation}</div>
+    </div>`;
+  h += `<div style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;">
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 1.0)">🔊 Слушать</button>
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.7)">🐢 Медленно</button>
     </div>`;
   h += `<div style="margin-top:24px;">
       <button style="background:#dc3545;" onclick="doRate('again')">Снова</button>
@@ -421,7 +517,7 @@ async function markKnown() {
 async function startLesson() { await buildQueue('normal'); showScreen('lesson'); }
 async function startFiveMinutes() { await buildQueue('five-minutes'); showScreen('five-minutes'); }
 
-// ====== 9. ИНИЦИАЛИЗАЦИЯ ======
+// ====== 12. ИНИЦИАЛИЗАЦИЯ ======
 async function seedIfEmpty() {
   const words = await getAll('words');
   if (words.length === 0) {
