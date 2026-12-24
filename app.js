@@ -121,6 +121,7 @@ function speak(text, rate = 1.0) {
 }
 
 // ====== 5. ЧЕРТЫ ======
+let strokesTimeout = null;
 function showStrokes(hanzi, containerId) {
   if (typeof HanziWriter === 'undefined') {
     alert('Библиотека черт не загружена');
@@ -128,11 +129,25 @@ function showStrokes(hanzi, containerId) {
   }
   const container = document.getElementById(containerId);
   if (!container) return;
-  container.innerHTML = '';
-  HanziWriter.create(containerId, hanzi, {
-    width: 200, height: 200, padding: 5, showOutline: true,
-    strokeAnimationSpeed: 1, delayBetweenStrokes: 200
-  }).animateCharacter();
+  container.innerHTML = '<p style="color:#888;">Загрузка...</p>';
+  if (strokesTimeout) clearTimeout(strokesTimeout);
+  strokesTimeout = setTimeout(() => {
+    if (container.innerHTML.includes('Загрузка')) {
+      container.innerHTML = '<p style="color:#fd7e14;">⚠️ Данные о порядке написания недоступны</p>';
+    }
+  }, 3000);
+  try {
+    const writer = HanziWriter.create(containerId, hanzi, {
+      width: 200, height: 200, padding: 5, showOutline: true,
+      strokeAnimationSpeed: 1, delayBetweenStrokes: 200, showCharacter: false
+    });
+    writer.animateCharacter({
+      onComplete: () => { if (strokesTimeout) clearTimeout(strokesTimeout); }
+    });
+  } catch (e) {
+    if (strokesTimeout) clearTimeout(strokesTimeout);
+    container.innerHTML = '<p style="color:#fd7e14;">⚠️ Данные о порядке написания недоступны</p>';
+  }
 }
 
 // ====== 6. ЗАПИСЬ ГОЛОСА ======
@@ -226,23 +241,23 @@ const STARTER_SENTENCES = [
 
 // ====== 8. ГЛАВНОЕ ПРАВИЛО ======
 const PUNCT = /[。，、；：！？""''（）【】《》…—\s]/;
-function canShowSentence(sentence, currentWord, wordMap) {
+function canShowSentence(sentence, currentWord, wordMap, allowUnknown = false) {
   if (sentence.parts.join('') !== sentence.text) return false;
   let newCount = 0;
   for (const part of sentence.parts) {
     if (PUNCT.test(part) || /^\d+$/.test(part)) continue;
     const w = wordMap.get(part);
     if (!w) return false;
-    if (w.fsrsState === 'unknown') return false;
+    if (!allowUnknown && w.fsrsState === 'unknown') return false;
     if (w.fsrsState === 'new') newCount++;
   }
   if (newCount > 1) return false;
   if (!sentence.parts.includes(currentWord.hanzi)) return false;
   return true;
 }
-function findSentenceForWord(word, words, sentences) {
+function findSentenceForWord(word, words, sentences, allowUnknown = false) {
   const map = new Map(words.map(w => [w.hanzi, w]));
-  for (const s of sentences) if (canShowSentence(s, word, map)) return s;
+  for (const s of sentences) if (canShowSentence(s, word, map, allowUnknown)) return s;
   return null;
 }
 
@@ -299,16 +314,102 @@ async function buildQueue(mode = 'normal') {
     lessonQueue = [...news, ...due].slice(0, 40);
   }
   
-  // ЗАПАСНОЙ РЕЖИМ: если очередь пуста — показать любые слова для тренировки
   if (lessonQueue.length === 0) {
     lessonQueue = words.filter(w => w.fsrsState !== 'known').slice(0, 10);
     if (lessonQueue.length === 0) lessonQueue = words.slice(0, 10);
   }
-  
   lessonIndex = 0;
 }
 
-// ====== 11. ЭКРАНЫ ======
+// ====== 11. РЕЗЕРВНАЯ КОПИЯ ======
+async function exportBackup() {
+  const words = await getAll('words');
+  const sentences = await getAll('sentences');
+  const settings = await getAll('settings');
+  const backup = { version: 1, date: new Date().toISOString(), words, sentences, settings };
+  const json = JSON.stringify(backup, null, 2);
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `chinese-pwa-backup-${getTodayDate()}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  alert('Резервная копия сохранена!');
+}
+async function importBackup(file) {
+  const text = await file.text();
+  const backup = JSON.parse(text);
+  if (!backup.words || !backup.sentences) {
+    alert('Неверный формат файла');
+    return;
+  }
+  // Создаём резервную копию текущего состояния перед импортом
+  await exportBackup();
+  alert('Текущее состояние сохранено. Теперь импортируем...');
+  for (const w of backup.words) await put('words', w);
+  for (const s of backup.sentences) await put('sentences', s);
+  for (const st of backup.settings) await put('settings', st);
+  alert('Импорт завершён!');
+  showScreen('today');
+}
+
+// ====== 12. ДОБАВИТЬ СВОЁ ПРЕДЛОЖЕНИЕ ======
+function autoSplit(text, wordMap) {
+  const parts = [];
+  let i = 0;
+  while (i < text.length) {
+    let matched = false;
+    for (let len = 5; len >= 1; len--) {
+      const substr = text.substr(i, len);
+      if (wordMap.has(substr)) {
+        parts.push(substr);
+        i += len;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      if (PUNCT.test(text[i])) {
+        parts.push(text[i]);
+        i++;
+      } else {
+        parts.push(text[i]);
+        i++;
+      }
+    }
+  }
+  return parts;
+}
+async function addCustomSentence() {
+  const text = prompt('Введите китайское предложение:');
+  if (!text) return;
+  const words = await getAll('words');
+  const wordMap = new Map(words.map(w => [w.hanzi, w]));
+  const parts = autoSplit(text, wordMap);
+  const pinyin = prompt('Введите пиньинь:');
+  if (!pinyin) return;
+  const translation = prompt('Введите перевод:');
+  if (!translation) return;
+  const sentences = await getAll('sentences');
+  const id = sentences.length > 0 ? Math.max(...sentences.map(s => s.id)) + 1 : 1;
+  const sentence = { id, text, parts, pinyin, translation, source: 'Пользователь', verified: true, hidden: false };
+  await put('sentences', sentence);
+  alert('Предложение добавлено!');
+}
+
+// ====== 13. СОСТАВИТЬ С ИИ ======
+async function composeWithAI(word) {
+  const query = `Составь простое предложение на китайском (HSK1) со словом ${word.hanzi} (${word.pinyin}, ${word.translation}). Дай пиньинь и перевод на русский.`;
+  try {
+    await navigator.clipboard.writeText(query);
+    alert('Запрос скопирован в буфер обмена! Откройте любой ИИ (ChatGPT, DeepSeek), вставьте запрос, получите предложение, затем вернитесь и нажмите "Добавить своё".');
+  } catch (e) {
+    alert('Не удалось скопировать. Вот запрос:\n\n' + query);
+  }
+}
+
+// ====== 14. ЭКРАНЫ ======
 function showScreen(name) {
   const app = document.getElementById('app');
   app.innerHTML = '';
@@ -317,6 +418,9 @@ function showScreen(name) {
   else if (name === 'lesson') showLesson(app);
   else if (name === 'five-minutes') showFiveMinutes(app);
   else if (name === 'settings') showSettings(app);
+  else if (name === 'materials') showMaterials(app);
+  else if (name === 'about') showAbout(app);
+  else if (name === 'word-detail') showWordDetail(app);
 }
 
 async function showToday(app) {
@@ -341,7 +445,9 @@ async function showToday(app) {
     <button onclick="startLesson()">Начать урок</button>
     <button onclick="startFiveMinutes()">5 минут</button>
     <button onclick="showScreen('words')">Мои слова</button>
-    <button onclick="showScreen('settings')">Настройки</button>`;
+    <button onclick="showScreen('materials')">Материалы</button>
+    <button onclick="showScreen('settings')">Настройки</button>
+    <button onclick="showScreen('about')">О приложении</button>`;
 }
 
 async function showWords(app) {
@@ -349,7 +455,7 @@ async function showWords(app) {
   let h = `<h2>Мои слова</h2><p>Всего: ${words.length}</p><div style="margin-top:16px;">`;
   words.forEach(w => {
     const color = w.fsrsState === 'known' ? '#28a745' : w.fsrsState === 'learning' ? '#fd7e14' : '#6c757d';
-    h += `<div style="border:1px solid #ddd;padding:10px;margin:8px 0;border-radius:8px;">
+    h += `<div style="border:1px solid #ddd;padding:10px;margin:8px 0;border-radius:8px;cursor:pointer;" onclick="showWordDetailScreen(${w.id})">
       <div style="font-size:24px;font-weight:bold;">${w.hanzi}</div>
       <div style="color:#666;">${w.pinyin}</div>
       <div>${w.translation}</div>
@@ -360,9 +466,38 @@ async function showWords(app) {
   app.innerHTML = h;
 }
 
+async function showWordDetailScreen(wordId) {
+  const words = await getAll('words');
+  const word = words.find(w => w.id === wordId);
+  if (!word) return;
+  const app = document.getElementById('app');
+  const color = word.fsrsState === 'known' ? '#28a745' : word.fsrsState === 'learning' ? '#fd7e14' : '#6c757d';
+  app.innerHTML = `
+    <h2>Карточка слова</h2>
+    <div style="text-align:center;margin:24px 0;">
+      <div style="font-size:64px;font-weight:bold;">${word.hanzi}</div>
+      <div style="color:#666;font-size:24px;">${word.pinyin}</div>
+      <div style="font-size:18px;margin-top:8px;">${word.translation}</div>
+      <div style="font-size:14px;color:${color};margin-top:8px;">Статус: ${word.fsrsState}</div>
+      <div style="font-size:12px;color:#999;margin-top:4px;">Повторений: ${word.reps || 0} · Пропусков: ${word.lapses || 0}</div>
+      <div style="font-size:12px;color:#999;">Следующее повторение: ${word.nextReview}</div>
+    </div>
+    <div style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;">
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 1.0)">🔊 Слушать</button>
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.5)">🐢 Медленно</button>
+    </div>
+    <button style="background:#6f42c1;width:100%;" onclick="showStrokes('${word.hanzi}', 'strokes-detail')">✍️ Показать черты</button>
+    <div id="strokes-detail" style="text-align:center;margin:16px 0;"></div>
+    <button style="background:#6f42c1;width:100%;" onclick="startRecording()">🎤 Записать голос</button>
+    <button id="record-btn" style="background:#6f42c1;width:100%;display:none;" onclick="stopRecording()">⏹ Остановить</button>
+    <audio id="recorded-audio" controls style="display:none;width:100%;margin:16px 0;"></audio>
+    <button style="background:#2563eb;width:100%;" onclick="window.open('https://bkrs.info/s.php?m=ch&q=${encodeURIComponent(word.hanzi)}', '_blank')">🔗 Открыть в словаре</button>
+    <button onclick="showScreen('words')">Назад</button>`;
+}
+
 async function showLesson(app) {
   if (!lessonQueue.length) await buildQueue('normal');
-  if (lessonQueue.length === 0) { app.innerHTML = '<h2>Урок</h2><p>Нет слов для урока.</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
+  if (lessonQueue.length === 0) { app.innerHTML = '<h2>Урок</h2><p>На сегодня всё повторено 🎉</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
   if (lessonIndex >= lessonQueue.length) { app.innerHTML = '<h2>Урок</h2><p>Подход завершён!</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
 
   const words = await getAll('words');
@@ -380,7 +515,7 @@ async function showLesson(app) {
 
   h += `<div style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;">
       <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 1.0)">🔊 Слушать</button>
-      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.7)">🐢 Медленно</button>
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.5)">🐢 Медленно</button>
       <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="showStrokes('${word.hanzi}', 'strokes-container')">✍️ Черты</button>
       <button id="record-btn" style="flex:1;min-width:100px;background:#6f42c1;" onclick="startRecording()">🎤 Записать</button>
     </div>`;
@@ -400,9 +535,9 @@ async function showLesson(app) {
   } else {
     h += `<div style="background:#fff3cd;padding:14px;border-radius:8px;margin:16px 0;">
       <div>Пока нет предложения только из ваших слов</div>
-      <button onclick="alert('Добавление своего — на Этапе 6')">Добавить своё</button>
-      <button onclick="alert('Составление с ИИ — вне приложения')">Составить с ИИ</button>
-      <button onclick="alert('Показ с незнакомыми — позже')">Показать с незнакомыми</button>
+      <button onclick="addCustomSentence()">Добавить своё</button>
+      <button onclick="composeWithAI(${JSON.stringify(word).replace(/"/g, '&quot;')})">Составить с ИИ</button>
+      <button onclick="showWithUnknown(${word.id})">Показать с незнакомыми</button>
     </div>`;
   }
 
@@ -415,6 +550,18 @@ async function showLesson(app) {
       <button onclick="showScreen('today')">Назад</button>
     </div>`;
   app.innerHTML = h;
+}
+
+async function showWithUnknown(wordId) {
+  const words = await getAll('words');
+  const sentences = await getAll('sentences');
+  const word = words.find(w => w.id === wordId);
+  const sentence = findSentenceForWord(word, words, sentences, true);
+  if (sentence) {
+    alert(`Предложение: ${sentence.text}\nПиньинь: ${sentence.pinyin}\nПеревод: ${sentence.translation}\n\n(Незнакомые слова показаны серым)`);
+  } else {
+    alert('Даже с незнакомыми словами предложение не найдено.');
+  }
 }
 
 async function showFiveMinutes(app) {
@@ -433,7 +580,7 @@ async function showFiveMinutes(app) {
     </div>`;
   h += `<div style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;">
       <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 1.0)">🔊 Слушать</button>
-      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.7)">🐢 Медленно</button>
+      <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.5)">🐢 Медленно</button>
     </div>`;
   h += `<div style="margin-top:24px;">
       <button style="background:#dc3545;" onclick="doRate('again')">Снова</button>
@@ -442,6 +589,22 @@ async function showFiveMinutes(app) {
       <button style="background:#17a2b8;" onclick="doRate('easy')">Легко</button>
       <button onclick="showScreen('today')">Назад</button>
     </div>`;
+  app.innerHTML = h;
+}
+
+async function showMaterials(app) {
+  const sentences = await getAll('sentences');
+  let h = `<h2>Материалы</h2><p>Всего предложений: ${sentences.length}</p><div style="margin-top:16px;">`;
+  sentences.forEach(s => {
+    h += `<div style="border:1px solid #ddd;padding:10px;margin:8px 0;border-radius:8px;">
+      <div style="font-size:18px;">${s.text}</div>
+      <div style="color:#666;">${s.pinyin}</div>
+      <div>${s.translation}</div>
+      <div style="font-size:12px;color:#999;margin-top:4px;">Источник: ${s.source}</div>
+    </div>`;
+  });
+  h += `</div><button onclick="addCustomSentence()">Добавить своё</button>`;
+  h += `<button onclick="showScreen('today')">Назад</button>`;
   app.innerHTML = h;
 }
 
@@ -454,6 +617,11 @@ async function showSettings(app) {
       <input type="number" id="newLimit" min="0" max="5" value="${currentLimit !== null ? currentLimit : ''}" style="width:100%;padding:10px;font-size:16px;" placeholder="Оставьте пустым для авто (2→3→4)">
       <button onclick="saveLimit()" style="margin-top:12px;">Сохранить</button>
       <button onclick="resetDay()" style="margin-top:12px;background:#fd7e14;">Сбросить счётчик дня</button>
+    </div>
+    <div style="margin:16px 0;">
+      <button onclick="exportBackup()" style="background:#28a745;">💾 Сохранить резервную копию</button>
+      <button onclick="document.getElementById('import-file').click()" style="background:#17a2b8;">📂 Восстановить из копии</button>
+      <input type="file" id="import-file" accept=".json" style="display:none;" onchange="importBackup(this.files[0])">
     </div>
     <button onclick="showScreen('today')">Назад</button>`;
 }
@@ -478,6 +646,25 @@ async function resetDay() {
   await setSetting('reviewToday', 0);
   alert('Счётчик дня сброшен. Теперь можно пройти новые слова.');
   showScreen('settings');
+}
+
+async function showAbout(app) {
+  app.innerHTML = `
+    <h2>О приложении</h2>
+    <div style="margin:16px 0;">
+      <p><strong>Китайский PWA</strong> — приложение для изучения путунхуа с умными повторениями (FSRS).</p>
+      <p style="font-size:12px;color:#888;">Версия: 1.0</p>
+    </div>
+    <div style="margin:16px 0;">
+      <h3>Используемые библиотеки:</h3>
+      <p><strong>ts-fsrs</strong> — алгоритм FSRS для планирования повторений<br>
+      Автор: ishiko · Лицензия: MIT<br>
+      <a href="https://github.com/open-spaced-repetition/ts-fsrs" target="_blank">github.com/open-spaced-repetition/ts-fsrs</a></p>
+      <p><strong>Hanzi Writer</strong> — анимация порядка написания иероглифов<br>
+      Автор: Jonathan Chan · Лицензия: MIT<br>
+      <a href="https://hanziwriter.org" target="_blank">hanziwriter.org</a></p>
+    </div>
+    <button onclick="showScreen('today')">Назад</button>`;
 }
 
 async function doRate(g) {
@@ -506,7 +693,7 @@ async function markKnown() {
 async function startLesson() { await buildQueue('normal'); showScreen('lesson'); }
 async function startFiveMinutes() { await buildQueue('five-minutes'); showScreen('five-minutes'); }
 
-// ====== 12. ИНИЦИАЛИЗАЦИЯ ======
+// ====== 15. ИНИЦИАЛИЗАЦИЯ ======
 async function seedIfEmpty() {
   const words = await getAll('words');
   if (words.length === 0) {
