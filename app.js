@@ -120,8 +120,7 @@ function speak(text, rate = 1.0) {
   }
 }
 
-// ====== 5. ЧЕРТЫ (hanzi-writer) ======
-let writerInstance = null;
+// ====== 5. ЧЕРТЫ ======
 function showStrokes(hanzi, containerId) {
   if (typeof HanziWriter === 'undefined') {
     alert('Библиотека черт не загружена');
@@ -130,23 +129,14 @@ function showStrokes(hanzi, containerId) {
   const container = document.getElementById(containerId);
   if (!container) return;
   container.innerHTML = '';
-  writerInstance = HanziWriter.create(containerId, hanzi, {
-    width: 200,
-    height: 200,
-    padding: 5,
-    showOutline: true,
-    strokeAnimationSpeed: 1,
-    delayBetweenStrokes: 200
-  });
-  writerInstance.animateCharacter();
+  HanziWriter.create(containerId, hanzi, {
+    width: 200, height: 200, padding: 5, showOutline: true,
+    strokeAnimationSpeed: 1, delayBetweenStrokes: 200
+  }).animateCharacter();
 }
 
 // ====== 6. ЗАПИСЬ ГОЛОСА ======
-let mediaRecorder = null;
-let audioChunks = [];
-let audioBlob = null;
-let audioUrl = null;
-
+let mediaRecorder = null, audioChunks = [];
 async function startRecording() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     alert('Запись голоса не поддерживается');
@@ -158,33 +148,22 @@ async function startRecording() {
     audioChunks = [];
     mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
     mediaRecorder.onstop = () => {
-      audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
-      audioUrl = URL.createObjectURL(audioBlob);
+      const blob = new Blob(audioChunks, { type: 'audio/webm' });
+      const url = URL.createObjectURL(blob);
       const audio = document.getElementById('recorded-audio');
-      if (audio) {
-        audio.src = audioUrl;
-        audio.style.display = 'block';
-      }
+      if (audio) { audio.src = url; audio.style.display = 'block'; }
       stream.getTracks().forEach(t => t.stop());
     };
     mediaRecorder.start();
     const btn = document.getElementById('record-btn');
-    if (btn) {
-      btn.textContent = 'Остановить';
-      btn.onclick = stopRecording;
-    }
-  } catch (e) {
-    alert('Ошибка доступа к микрофону: ' + e.message);
-  }
+    if (btn) { btn.textContent = '⏹ Остановить'; btn.onclick = stopRecording; }
+  } catch (e) { alert('Ошибка доступа к микрофону: ' + e.message); }
 }
 function stopRecording() {
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     mediaRecorder.stop();
     const btn = document.getElementById('record-btn');
-    if (btn) {
-      btn.textContent = 'Записать';
-      btn.onclick = startRecording;
-    }
+    if (btn) { btn.textContent = '🎤 Записать'; btn.onclick = startRecording; }
   }
 }
 
@@ -315,10 +294,17 @@ async function buildQueue(mode = 'normal') {
   if (mode === 'five-minutes') {
     lessonQueue = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today).slice(0, 40);
   } else {
-    const news = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown').slice(0, limit - stats.newToday);
+    const news = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown').slice(0, Math.max(0, limit - stats.newToday));
     const due = words.filter(w => w.fsrsState !== 'known' && w.fsrsState !== 'new' && (w.nextReview || '') <= today);
     lessonQueue = [...news, ...due].slice(0, 40);
   }
+  
+  // ЗАПАСНОЙ РЕЖИМ: если очередь пуста — показать любые слова для тренировки
+  if (lessonQueue.length === 0) {
+    lessonQueue = words.filter(w => w.fsrsState !== 'known').slice(0, 10);
+    if (lessonQueue.length === 0) lessonQueue = words.slice(0, 10);
+  }
+  
   lessonIndex = 0;
 }
 
@@ -346,7 +332,7 @@ async function showToday(app) {
   app.innerHTML = `
     <h2>Сегодня</h2>
     <div style="margin:16px 0;">
-      <p><strong>Новых слов:</strong> ${newCount} (лимит сегодня: ${limit - stats.newToday})</p>
+      <p><strong>Новых слов:</strong> ${newCount} (лимит сегодня: ${Math.max(0, limit - stats.newToday)})</p>
       <p><strong>На повторении сейчас:</strong> ${dueCount}</p>
       <p><strong>Знаю (known):</strong> ${knownCount}</p>
       <p style="font-size:12px;color:#888;">Повторений сегодня: ${stats.reviewToday}</p>
@@ -376,7 +362,7 @@ async function showWords(app) {
 
 async function showLesson(app) {
   if (!lessonQueue.length) await buildQueue('normal');
-  if (lessonQueue.length === 0) { app.innerHTML = '<h2>Урок</h2><p>На сегодня всё повторено 🎉</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
+  if (lessonQueue.length === 0) { app.innerHTML = '<h2>Урок</h2><p>Нет слов для урока.</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
   if (lessonIndex >= lessonQueue.length) { app.innerHTML = '<h2>Урок</h2><p>Подход завершён!</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
 
   const words = await getAll('words');
@@ -392,7 +378,6 @@ async function showLesson(app) {
       <div style="font-size:12px;color:#999;margin-top:4px;">статус: ${word.fsrsState} · ${word.source}</div>
     </div>`;
 
-  // Кнопки звука, черт, записи
   h += `<div style="display:flex;gap:8px;margin:16px 0;flex-wrap:wrap;">
       <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 1.0)">🔊 Слушать</button>
       <button style="flex:1;min-width:100px;background:#6f42c1;" onclick="speak('${word.hanzi}', 0.7)">🐢 Медленно</button>
@@ -400,10 +385,7 @@ async function showLesson(app) {
       <button id="record-btn" style="flex:1;min-width:100px;background:#6f42c1;" onclick="startRecording()">🎤 Записать</button>
     </div>`;
   
-  // Контейнер для черт
   h += `<div id="strokes-container" style="text-align:center;margin:16px 0;"></div>`;
-  
-  // Аудиоплеер для записи
   h += `<audio id="recorded-audio" controls style="display:none;width:100%;margin:16px 0;"></audio>`;
 
   if (sentence) {
@@ -471,6 +453,7 @@ async function showSettings(app) {
       <label style="display:block;margin-bottom:8px;"><strong>Лимит новых слов в день (0-5):</strong></label>
       <input type="number" id="newLimit" min="0" max="5" value="${currentLimit !== null ? currentLimit : ''}" style="width:100%;padding:10px;font-size:16px;" placeholder="Оставьте пустым для авто (2→3→4)">
       <button onclick="saveLimit()" style="margin-top:12px;">Сохранить</button>
+      <button onclick="resetDay()" style="margin-top:12px;background:#fd7e14;">Сбросить счётчик дня</button>
     </div>
     <button onclick="showScreen('today')">Назад</button>`;
 }
@@ -488,6 +471,12 @@ async function saveLimit() {
       alert('Введите число от 0 до 5');
     }
   }
+  showScreen('settings');
+}
+async function resetDay() {
+  await setSetting('newToday', 0);
+  await setSetting('reviewToday', 0);
+  alert('Счётчик дня сброшен. Теперь можно пройти новые слова.');
   showScreen('settings');
 }
 
