@@ -1,4 +1,4 @@
-const CACHE_NAME = 'chinese-pwa-v9';
+const CACHE_NAME = 'chinese-pwa-v11';
 const ASSETS_TO_CACHE = [
   '/chinese-pwa/',
   '/chinese-pwa/index.html',
