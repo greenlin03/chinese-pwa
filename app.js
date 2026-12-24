@@ -9,8 +9,13 @@ function addDays(dateStr, days) {
   d.setDate(d.getDate() + days);
   return d.toISOString().split('T')[0];
 }
+function daysBetween(d1, d2) {
+  const a = new Date(d1 + 'T04:00:00');
+  const b = new Date(d2 + 'T04:00:00');
+  return Math.floor((b - a) / (1000 * 60 * 60 * 24));
+}
 
-// ====== 2. ИНДЕКСИРОВАННАЯ БАЗА (структура НЕ меняется = прогресс не стирается) ======
+// ====== 2. ИНДЕКСИРОВАННАЯ БАЗА ======
 const DB_NAME = 'ChinesePWA_DB';
 const DB_VERSION = 3;
 let db = null;
@@ -44,24 +49,30 @@ function put(store, obj) {
     r.onsuccess = () => res(); r.onerror = () => rej(r.error);
   });
 }
-function clearStore(store) {
+async function getSetting(key, defaultValue) {
   return new Promise((res, rej) => {
-    const r = db.transaction([store], 'readwrite').objectStore(store).clear();
+    const r = db.transaction(['settings'], 'readonly').objectStore('settings').get(key);
+    r.onsuccess = () => res(r.result ? r.result.value : defaultValue);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function setSetting(key, value) {
+  return new Promise((res, rej) => {
+    const r = db.transaction(['settings'], 'readwrite').objectStore('settings').put({ key, value });
     r.onsuccess = () => res(); r.onerror = () => rej(r.error);
   });
 }
 
-// ====== 3. FSRS (ts-fsrs из vendor; desired retention 0.9) ======
+// ====== 3. FSRS ======
 let scheduler = null;
 async function initFSRS() {
   try {
     if (typeof FSRS !== 'undefined' && FSRS.DefaultScheduler) {
       scheduler = await FSRS.DefaultScheduler({ desiredRetention: 0.9 });
-      console.log('FSRS (ts-fsrs) готов');
+      console.log('FSRS готов');
     }
-  } catch (e) { console.warn('FSRS не загрузился, включён запасной расчёт', e); }
+  } catch (e) { console.warn('FSRS не загрузился', e); }
 }
-// Запасная таблица интервалов, если библиотека недоступна (приложение не должно падать)
 function fallbackRate(word, grade) {
   const s = word.stability || 0;
   let ns = grade === 'again' ? 0 : grade === 'hard' ? Math.max(1, s * 1.2) : grade === 'good' ? Math.max(1, s * 2.5) : Math.max(2, s * 4);
@@ -76,7 +87,7 @@ async function applyGrade(word, gradeKey) {
     try {
       const out = scheduler.review({ card: word.fsrs, grade: map[gradeKey], now });
       word.fsrs = out.card;
-      const st = out.card.state; // 0 New,1 Learning,2 Review,3 Relearning
+      const st = out.card.state;
       const stab = out.card.stability || 0;
       if (st === 0) word.fsrsState = 'new';
       else if (st === 2 && stab >= 21) word.fsrsState = 'known';
@@ -96,7 +107,7 @@ async function applyGrade(word, gradeKey) {
   await put('words', word);
 }
 
-// ====== 4. СТАРТОВЫЕ СЛОВА (со статусами, чтобы правило работало) ======
+// ====== 4. СТАРТОВЫЕ ДАННЫЕ ======
 function mk(id, hanzi, pinyin, translation, type, state) {
   return { id, hanzi, pinyin, translation, hsk: 1, type, source: 'HSK1 (ИИ, не проверено)',
     verified: false, dateAdded: getTodayDate(), fsrsState: state,
@@ -106,49 +117,41 @@ function mk(id, hanzi, pinyin, translation, type, state) {
     history: [] };
 }
 const STARTER_WORDS = [
-  // местоимения и частое — считаем уже известным (known)
   mk(1,'我','wǒ','я','pronoun','known'), mk(2,'你','nǐ','ты','pronoun','known'),
   mk(3,'他','tā','он','pronoun','known'), mk(4,'她','tā','она','pronoun','known'),
   mk(5,'我们','wǒmen','мы','pronoun','known'), mk(7,'他们','tāmen','они','pronoun','known'),
   mk(8,'这','zhè','этот','pronoun','known'), mk(9,'那','nà','тот','pronoun','known'),
   mk(11,'谁','shuí','кто','pronoun','learning'), mk(12,'什么','shénme','что','pronoun','learning'),
-  // глаголы-связки и частые глаголы — known/learning
   mk(41,'是','shì','быть','verb','known'), mk(42,'有','yǒu','иметь','known'),
   mk(43,'看','kàn','смотреть','verb','known'), mk(45,'说','shuō','говорить','verb','known'),
-  mk(48,'吃','chī','есть (еду)','verb','known'), mk(49,'喝','hē','пить','verb','known'),
+  mk(48,'吃','chī','есть','verb','known'), mk(49,'喝','hē','пить','verb','known'),
   mk(51,'来','lái','приходить','verb','known'), mk(52,'做','zuò','делать','verb','known'),
   mk(57,'学习','xuéxí','учиться','verb','known'), mk(59,'叫','jiào','называться','verb','known'),
-  mk(60,'认识','rènshi','знать (кого-л.)','verb','learning'),
-  // прилагательные — learning
+  mk(60,'认识','rènshi','знать','verb','learning'),
   mk(31,'好','hǎo','хороший','adjective','known'), mk(38,'高兴','gāoxìng','радостный','adjective','learning'),
   mk(39,'漂亮','piàoliang','красивый','adjective','learning'), mk(40,'忙','máng','занятой','adjective','learning'),
   mk(36,'冷','lěng','холодный','adjective','learning'), mk(37,'热','rè','горячий','adjective','learning'),
-  // числительные/вопросы — learning
   mk(17,'一','yī','один','number','learning'), mk(26,'十','shí','десять','number','learning'),
   mk(14,'几','jǐ','сколько','pronoun','learning'),
-  // грамматика — known
   mk(61,'的','de','частица','particle','known'), mk(62,'了','le','частица','particle','known'),
-  mk(63,'吗','ma','вопрос','particle','known'), mk(64,'个','gè','счётное слово','measure','known'),
+  mk(63,'吗','ma','вопрос','particle','known'), mk(64,'个','gè','счётное','measure','known'),
   mk(65,'不','bù','не','adverb','known'), mk(66,'很','hěn','очень','adverb','known'),
-  mk(69,'在','zài','в/находиться','preposition','known'), mk(70,'和','hé','и/с','conjunction','known'),
-  // новые слова урока (new) — для них ищем предложение
+  mk(69,'在','zài','в','preposition','known'), mk(70,'和','hé','и','conjunction','known'),
   mk(71,'学生','xuésheng','студент','noun','new'), mk(72,'老师','lǎoshī','учитель','noun','new'),
-  mk(73,'中文','zhōngwén','китайский язык','noun','new'), mk(74,'书','shū','книга','noun','new'),
-  mk(75,'水','shuǐ','вода','noun','new'), mk(76,'饭','fàn','еда/рис','noun','new'),
-  mk(77,'家','jiā','дом/семья','noun','new'), mk(78,'名字','míngzi','имя','noun','new'),
+  mk(73,'中文','zhōngwén','китайский','noun','new'), mk(74,'书','shū','книга','noun','new'),
+  mk(75,'水','shuǐ','вода','noun','new'), mk(76,'饭','fàn','еда','noun','new'),
+  mk(77,'家','jiā','дом','noun','new'), mk(78,'名字','míngzi','имя','noun','new'),
   mk(79,'今天','jīntiān','сегодня','noun','new'), mk(80,'明天','míngtiān','завтра','noun','new'),
   mk(81,'朋友','péngyou','друг','noun','new'), mk(82,'爱','ài','любить','verb','new'),
-  mk(83,'想','xiǎng','хотеть/думать','verb','new')
+  mk(83,'想','xiǎng','хотеть','verb','new')
 ];
-
-// ====== 5. СТАРТОВЫЕ ПРЕДЛОЖЕНИЯ (только слова из базы + пунктуация) ======
 function ms(id, text, parts, pinyin, translation) {
   return { id, text, parts, pinyin, translation, source: 'ИИ, не проверено', verified: false, hidden: false };
 }
 const STARTER_SENTENCES = [
   ms(1,'我是学生。',['我','是','学生','。'],'wǒ shì xuésheng.','Я студент.'),
   ms(2,'你是老师吗？',['你','是','老师','吗','？'],'nǐ shì lǎoshī ma?','Ты учитель?'),
-  ms(3,'这是中文。',['这','是','中文','。'],'zhè shì zhōngwén.','Это китайский язык.'),
+  ms(3,'这是中文。',['这','是','中文','。'],'zhè shì zhōngwén.','Это китайский.'),
   ms(4,'我有书。',['我','有','书','。'],'wǒ yǒu shū.','У меня есть книга.'),
   ms(5,'他喝水。',['他','喝','水','。'],'tā hē shuǐ.','Он пьёт воду.'),
   ms(6,'你吃饭。',['你','吃','饭','。'],'nǐ chī fàn.','Ты ешь.'),
@@ -161,20 +164,20 @@ const STARTER_SENTENCES = [
   ms(13,'想朋友。',['想','朋友','。'],'xiǎng péngyou.','Скучаю по другу.')
 ];
 
-// ====== 6. ГЛАВНОЕ ПРАВИЛО ======
-const PUNCT = /[。，、；：！？“”‘’（）【】《》…—\s]/;
+// ====== 5. ГЛАВНОЕ ПРАВИЛО ======
+const PUNCT = /[。，、；：！？""''（）【】《》…—\s]/;
 function canShowSentence(sentence, currentWord, wordMap) {
-  if (sentence.parts.join('') !== sentence.text) return false; // склейка == тексту
+  if (sentence.parts.join('') !== sentence.text) return false;
   let newCount = 0;
   for (const part of sentence.parts) {
     if (PUNCT.test(part) || /^\d+$/.test(part)) continue;
     const w = wordMap.get(part);
-    if (!w) return false;                 // часть не слово из базы
-    if (w.fsrsState === 'unknown') return false; // только new/learning/known
+    if (!w) return false;
+    if (w.fsrsState === 'unknown') return false;
     if (w.fsrsState === 'new') newCount++;
   }
-  if (newCount > 1) return false;         // не больше одного нового
-  if (!sentence.parts.includes(currentWord.hanzi)) return false; // на карточке есть X
+  if (newCount > 1) return false;
+  if (!sentence.parts.includes(currentWord.hanzi)) return false;
   return true;
 }
 function findSentenceForWord(word, words, sentences) {
@@ -183,15 +186,61 @@ function findSentenceForWord(word, words, sentences) {
   return null;
 }
 
-// ====== 7. СОСТОЯНИЕ УРОКА ======
-let lessonQueue = [], lessonIndex = 0;
+// ====== 6. ЛИМИТЫ ДНЯ И ТОРМОЗ ======
+async function getDailyStats() {
+  const today = getTodayDate();
+  const lastActive = await getSetting('lastActiveDate', null);
+  const newToday = await getSetting('newToday', 0);
+  const reviewToday = await getSetting('reviewToday', 0);
+  const dayCount = await getSetting('dayCount', 0);
+  // Сброс после перерыва >= 2 дней
+  if (lastActive && daysBetween(lastActive, today) >= 2) {
+    await setSetting('newToday', 0);
+    await setSetting('reviewToday', 0);
+    return { newToday: 0, reviewToday: 0, dayCount, lastActive: today };
+  }
+  return { newToday, reviewToday, dayCount, lastActive };
+}
+async function updateDailyStats(type) {
+  const stats = await getDailyStats();
+  if (type === 'new') await setSetting('newToday', stats.newToday + 1);
+  else if (type === 'review') await setSetting('reviewToday', stats.reviewToday + 1);
+  await setSetting('lastActiveDate', getTodayDate());
+}
+async function getDailyLimit() {
+  const custom = await getSetting('newLimit', null);
+  if (custom !== null) return custom;
+  const stats = await getDailyStats();
+  const day = stats.dayCount + 1;
+  if (day === 1) return 2;
+  if (day === 2) return 3;
+  return 4;
+}
+function checkBrake(reviewCount) {
+  if (reviewCount > 60) return { brake: true, message: 'Вы сделали более 60 повторений. Рекомендуется остановиться.' };
+  if (reviewCount > 40) return { brake: false, message: 'Вы сделали более 40 повторений. Подумайте об отдыхе.' };
+  return { brake: false, message: null };
+}
 
-async function buildQueue() {
+// ====== 7. СОСТОЯНИЕ УРОКА ======
+let lessonQueue = [], lessonIndex = 0, lessonMode = 'normal';
+
+async function buildQueue(mode = 'normal') {
+  lessonMode = mode;
   const words = await getAll('words');
   const today = getTodayDate();
-  const due = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today);
-  const news = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown');
-  lessonQueue = (due.length ? due : news).slice(0, 40); // максимум 40 за подход
+  const stats = await getDailyStats();
+  const limit = await getDailyLimit();
+  
+  if (mode === 'five-minutes') {
+    // Только срочные повторения (nextReview <= сегодня)
+    lessonQueue = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today).slice(0, 40);
+  } else {
+    // Обычный режим: лимит новых + все просроченные повторения
+    const news = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown').slice(0, limit - stats.newToday);
+    const due = words.filter(w => w.fsrsState !== 'known' && w.fsrsState !== 'new' && (w.nextReview || '') <= today);
+    lessonQueue = [...news, ...due].slice(0, 40);
+  }
   lessonIndex = 0;
 }
 
@@ -202,23 +251,33 @@ function showScreen(name) {
   if (name === 'today') showToday(app);
   else if (name === 'words') showWords(app);
   else if (name === 'lesson') showLesson(app);
+  else if (name === 'five-minutes') showFiveMinutes(app);
+  else if (name === 'settings') showSettings(app);
 }
 
 async function showToday(app) {
   const words = await getAll('words');
   const today = getTodayDate();
+  const stats = await getDailyStats();
+  const limit = await getDailyLimit();
   const newCount = words.filter(w => w.fsrsState === 'new' || w.fsrsState === 'unknown').length;
   const dueCount = words.filter(w => w.fsrsState !== 'known' && (w.nextReview || '') <= today).length;
   const knownCount = words.filter(w => w.fsrsState === 'known').length;
+  const brake = checkBrake(stats.reviewToday);
+  
   app.innerHTML = `
     <h2>Сегодня</h2>
     <div style="margin:16px 0;">
-      <p><strong>Новых слов:</strong> ${newCount}</p>
+      <p><strong>Новых слов:</strong> ${newCount} (лимит сегодня: ${limit - stats.newToday})</p>
       <p><strong>На повторении сейчас:</strong> ${dueCount}</p>
       <p><strong>Знаю (known):</strong> ${knownCount}</p>
+      <p style="font-size:12px;color:#888;">Повторений сегодня: ${stats.reviewToday}</p>
+      ${brake.message ? `<p style="color:${brake.brake ? 'red' : 'orange'};">${brake.message}</p>` : ''}
     </div>
     <button onclick="startLesson()">Начать урок</button>
-    <button onclick="showScreen('words')">Мои слова</button>`;
+    <button onclick="startFiveMinutes()">5 минут</button>
+    <button onclick="showScreen('words')">Мои слова</button>
+    <button onclick="showScreen('settings')">Настройки</button>`;
 }
 
 async function showWords(app) {
@@ -238,7 +297,7 @@ async function showWords(app) {
 }
 
 async function showLesson(app) {
-  if (!lessonQueue.length) await buildQueue();
+  if (!lessonQueue.length) await buildQueue('normal');
   if (lessonQueue.length === 0) { app.innerHTML = '<h2>Урок</h2><p>На сегодня всё повторено 🎉</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
   if (lessonIndex >= lessonQueue.length) { app.innerHTML = '<h2>Урок</h2><p>Подход завершён!</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
 
@@ -268,8 +327,8 @@ async function showLesson(app) {
     h += `<div style="background:#fff3cd;padding:14px;border-radius:8px;margin:16px 0;">
       <div>Пока нет предложения только из ваших слов</div>
       <button onclick="alert('Добавление своего — на Этапе 6')">Добавить своё</button>
-      <button onclick="alert('Составление с ИИ — вне приложения (ТЗ: без чата с ИИ внутри)')">Составить с ИИ</button>
-      <button onclick="alert('Показ с незнакомыми — на Этапе 4')">Показать с незнакомыми</button>
+      <button onclick="alert('Составление с ИИ — вне приложения')">Составить с ИИ</button>
+      <button onclick="alert('Показ с незнакомыми — позже')">Показать с незнакомыми</button>
     </div>`;
   }
 
@@ -284,26 +343,83 @@ async function showLesson(app) {
   app.innerHTML = h;
 }
 
+async function showFiveMinutes(app) {
+  if (!lessonQueue.length) await buildQueue('five-minutes');
+  if (lessonQueue.length === 0) { app.innerHTML = '<h2>5 минут</h2><p>Нет срочных повторений 🎉</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
+  if (lessonIndex >= lessonQueue.length) { app.innerHTML = '<h2>5 минут</h2><p>Быстрый прогон завершён!</p><button onclick="showScreen(\'today\')">Назад</button>'; return; }
+
+  const words = await getAll('words');
+  const word = words.find(w => w.id === lessonQueue[lessonIndex].id);
+
+  let h = `<h2>5 минут <span style="font-size:14px;color:#888;">(${lessonIndex + 1}/${lessonQueue.length})</span></h2>`;
+  h += `<div style="text-align:center;margin:24px 0;">
+      <div style="font-size:48px;font-weight:bold;">${word.hanzi}</div>
+      <div style="color:#666;font-size:20px;">${word.pinyin}</div>
+      <div style="margin-top:8px;">${word.translation}</div>
+    </div>`;
+  h += `<div style="margin-top:24px;">
+      <button style="background:#dc3545;" onclick="doRate('again')">Снова</button>
+      <button style="background:#fd7e14;" onclick="doRate('hard')">Трудно</button>
+      <button style="background:#28a745;" onclick="doRate('good')">Хорошо</button>
+      <button style="background:#17a2b8;" onclick="doRate('easy')">Легко</button>
+      <button onclick="showScreen('today')">Назад</button>
+    </div>`;
+  app.innerHTML = h;
+}
+
+async function showSettings(app) {
+  const currentLimit = await getSetting('newLimit', null);
+  app.innerHTML = `
+    <h2>Настройки</h2>
+    <div style="margin:16px 0;">
+      <label style="display:block;margin-bottom:8px;"><strong>Лимит новых слов в день (0-5):</strong></label>
+      <input type="number" id="newLimit" min="0" max="5" value="${currentLimit !== null ? currentLimit : ''}" style="width:100%;padding:10px;font-size:16px;" placeholder="Оставьте пустым для авто (2→3→4)">
+      <button onclick="saveLimit()" style="margin-top:12px;">Сохранить</button>
+    </div>
+    <button onclick="showScreen('today')">Назад</button>`;
+}
+async function saveLimit() {
+  const val = document.getElementById('newLimit').value;
+  if (val === '') {
+    await setSetting('newLimit', null);
+    alert('Лимит сброшен на авто (2→3→4)');
+  } else {
+    const n = parseInt(val);
+    if (n >= 0 && n <= 5) {
+      await setSetting('newLimit', n);
+      alert(`Лимит установлен: ${n}`);
+    } else {
+      alert('Введите число от 0 до 5');
+    }
+  }
+  showScreen('settings');
+}
+
 async function doRate(g) {
   const words = await getAll('words');
   const word = words.find(w => w.id === lessonQueue[lessonIndex].id);
   await applyGrade(word, g);
+  await updateDailyStats(word.fsrsState === 'new' ? 'new' : 'review');
   lessonIndex++;
-  showLesson(document.getElementById('app'));
+  if (lessonMode === 'five-minutes') showFiveMinutes(document.getElementById('app'));
+  else showLesson(document.getElementById('app'));
 }
 async function markKnown() {
   const words = await getAll('words');
   const word = words.find(w => w.id === lessonQueue[lessonIndex].id);
   word.fsrsState = 'known';
   word.stability = 21;
-  word.nextReview = addDays(getTodayDate(), 3 + Math.floor(Math.random() * 5)); // 3–7 дней
+  word.nextReview = addDays(getTodayDate(), 3 + Math.floor(Math.random() * 5));
   word.history = word.history || [];
   word.history.push({ date: new Date().toISOString(), rating: 'manual_known' });
   await put('words', word);
+  await updateDailyStats('review');
   lessonIndex++;
-  showLesson(document.getElementById('app'));
+  if (lessonMode === 'five-minutes') showFiveMinutes(document.getElementById('app'));
+  else showLesson(document.getElementById('app'));
 }
-async function startLesson() { await buildQueue(); showScreen('lesson'); }
+async function startLesson() { await buildQueue('normal'); showScreen('lesson'); }
+async function startFiveMinutes() { await buildQueue('five-minutes'); showScreen('five-minutes'); }
 
 // ====== 9. ИНИЦИАЛИЗАЦИЯ ======
 async function seedIfEmpty() {
